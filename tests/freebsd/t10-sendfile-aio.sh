@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# T10 - the sendfile and the asynchronous counters agree with the bytes moved
+# T10 - the sendfile is network io and is not counted; the asynchronous
+#       counters agree with the bytes moved
 
 . "$(dirname "$0")/common.sh"
 
@@ -40,23 +41,19 @@ run_load() {
 	wait $IPID 2>/dev/null
 }
 
-# sendfile reports the bytes in sbytes, not in the return value; the write
-# counter must still match what the helper sent over the loopback socket
+# sendfile always sends a regular file out of a stream socket on FreeBSD, so
+# its bytes are network io and must not show up in the counters; the aio phase
+# below is the positive control that proves the sampler is alive
 run_load s "$TMPD/sf"
 
 WANT=$(awk '/^TOTAL/ { print $3 }' "$TMPD/sf.helper")
 GOT=$(last_bytes "$TMPD/sf.iotop" "$HPID" write)
 
 nonzero "the helper sent bytes over the socket" "$WANT"
-nonzero "iotop reports the sendfile bytes of the helper" "$GOT"
+# the helper writes the few bytes of its report to a file, allow for that
+check "the sendfile bytes are not counted as writes (got $GOT)" test "$GOT" -lt 4096
 
-if within "$GOT" "$WANT" 3; then
-	pass "the write counter matches the sendfile bytes ($GOT vs $WANT)"
-else
-	fail "the write counter matches the sendfile bytes ($GOT vs $WANT)"
-fi
-
-# the peer is drained with recv, which the backend does not count
+# the peer is drained with recv, which the backend does not count either
 GOTR=$(last_bytes "$TMPD/sf.iotop" "$HPID" read)
 check "a sender shows almost no reads (got $GOTR)" test "$GOTR" -lt 4096
 

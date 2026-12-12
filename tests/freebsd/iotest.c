@@ -8,6 +8,7 @@ numbers printed by iotop can be compared with them.
 
 	iotest r|w <path> <total_bytes> <seconds> [threads] [linger] [go]
 	iotest s|a <path> <total_bytes> <seconds> [linger] [go]
+	iotest n <total_bytes> <seconds> [linger] [go]
 
 The rate is total_bytes/seconds spread over the given number of threads. When
 the transfer is over the process sleeps for linger seconds (3 by default) so
@@ -16,7 +17,9 @@ that a sampler that runs once per second can still see the last counters.
 The s mode sends the file over a loopback socket with sendfile(2); the moved
 bytes are the ones reported in sbytes. The a mode reads with aio_read(2) and
 writes the same bytes with aio_write(2) to <path>.aw, and reports both totals;
-the moved bytes are the ones reported by aio_return(2).
+the moved bytes are the ones reported by aio_return(2). The n mode moves the
+bytes over a socketpair without touching any file, so that a test can check
+that the network io of the sockets is not counted; it has no path argument.
 */
 
 #include <aio.h>
@@ -277,6 +280,74 @@ static int do_aio(const char *path,unsigned long long total,long long chunk_ns,u
 	return 0;
 }
 
+/* move the bytes over a socketpair: the process leader writes them and a
+   helper thread drains the peer, so no file is touched and no socket buffer
+   fills up; the written bytes are reported as the total */
+struct netjob {
+	int fd;			// the reading end of the pair
+	unsigned long long want;
+	unsigned long long done;
+};
+
+static void *net_drain(void *arg) {
+	struct netjob *j=arg;
+	unsigned char buf[CHUNK];
+	ssize_t n;
+
+	while (j->done<j->want&&(n=read(j->fd,buf,sizeof buf))>0)
+		j->done+=(unsigned long long)n;
+	return NULL;
+}
+
+static unsigned long long do_net(unsigned long long total,long long chunk_ns) {
+	struct netjob j;
+	pthread_t th;
+	unsigned char *buf;
+	unsigned long long done=0;
+	int sv[2];
+
+	if (socketpair(AF_UNIX,SOCK_STREAM,0,sv)) {
+		fprintf(stderr,"iotest: socketpair: %s\n",strerror(errno));
+		return 0;
+	}
+	buf=malloc(CHUNK);
+	if (!buf) {
+		close(sv[0]);
+		close(sv[1]);
+		return 0;
+	}
+	memset(buf,'x',CHUNK);
+	j.fd=sv[1];
+	j.want=total;
+	j.done=0;
+	if (pthread_create(&th,NULL,net_drain,&j)) {
+		fprintf(stderr,"iotest: pthread_create failed\n");
+		free(buf);
+		close(sv[0]);
+		close(sv[1]);
+		return 0;
+	}
+	while (done<total) {
+		size_t want=total-done<(unsigned long long)CHUNK?(size_t)(total-done):CHUNK;
+		ssize_t n=write(sv[0],buf,want);
+
+		if (n<0) {
+			if (errno==EINTR)
+				continue;
+			break;
+		}
+		if (!n)
+			break;
+		done+=(unsigned long long)n;
+		pace(chunk_ns);
+	}
+	free(buf);
+	close(sv[0]); // the EOF that ends the drainer
+	pthread_join(th,NULL);
+	close(sv[1]);
+	return done;
+}
+
 int main(int argc,char **argv) {
 	unsigned long long total;
 	int threads=1,linger=3,nsec=1;
@@ -285,9 +356,45 @@ int main(int argc,char **argv) {
 	long long per_chunk_ns;
 	int i;
 
+	// the network mode: no file, so the argument order shifts by one slot
+	if (argc>=4&&argv[1][0]=='n') {
+		unsigned long long ntotal;
+		int nnsec,nlinger;
+		long long chunk_ns=0;
+		unsigned long long dw;
+
+		ntotal=strtoull(argv[2],NULL,10);
+		nnsec=atoi(argv[3]);
+		if (!nnsec)
+			nnsec=1;
+		nlinger=argc>4?atoi(argv[4]):3;
+		printf("PID %d\n",(int)getpid());
+		fflush(stdout);
+		if (ntotal/CHUNK)
+			chunk_ns=(long long)nnsec*1000000000LL/(long long)(ntotal/CHUNK);
+		if (argc>5) { // an optional go file, as for the other modes
+			struct timespec gs={0,10000000};
+			int n=0;
+
+			while (access(argv[5],F_OK)&&n<3000) {
+				nanosleep(&gs,NULL);
+				n++;
+			}
+		}
+		dw=do_net(ntotal,chunk_ns);
+		printf("THREAD %u %llu\n",self_lwpid(),dw);
+		printf("TOTAL 0 %llu\n",dw);
+		fflush(stdout);
+		if (nlinger>0)
+			sleep((unsigned)nlinger);
+		sleep(2); // the process has to outlive the last sample
+		return 0;
+	}
+
 	if (argc<5) {
 		fprintf(stderr,"usage: %s r|w <path> <total_bytes> <seconds> [threads] [linger] [go]\n"
-			"       %s s|a <path> <total_bytes> <seconds> [linger] [go]\n",argv[0],argv[0]);
+			"       %s s|a <path> <total_bytes> <seconds> [linger] [go]\n"
+			"       %s n <total_bytes> <seconds> [linger] [go]\n",argv[0],argv[0],argv[0]);
 		return 2;
 	}
 	total=strtoull(argv[3],NULL,10);

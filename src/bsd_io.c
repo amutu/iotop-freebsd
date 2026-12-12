@@ -22,12 +22,15 @@ You should have received a copy of the GNU General Public License along with thi
  * events for ZFS, which is the default root filesystem.
  *
  * What is left is the syscall boundary. A long running dtrace(1) child
- * aggregates the bytes moved by the read/write family of syscalls, by
- * sendfile and by the results of the asynchronous read/write pair, per
- * thread, and prints the aggregates once per second; this process reads that
- * stream and keeps running totals per tid. The resulting numbers are the
- * equivalent of rchar/wchar (the VFS columns of iotop), not of read_bytes
- * (the disk columns), which is why the port reports them in both.
+ * aggregates the bytes moved by the read/write family of syscalls and by the
+ * results of the asynchronous read/write pair, per thread, and prints the
+ * aggregates once per second; this process reads that stream and keeps running
+ * totals per tid. Only the descriptors that refer to regular files are counted,
+ * so the network io of sockets is not in the numbers; sendfile is left out
+ * entirely, because on FreeBSD it always sends a file out of a socket. The
+ * resulting numbers are the equivalent of rchar/wchar (the VFS columns of
+ * iotop) restricted to regular files, not of read_bytes (the disk columns),
+ * which is why the port reports them in both.
  */
 
 #include "iotop.h"
@@ -48,42 +51,104 @@ You should have received a copy of the GNU General Public License along with thi
 /* the syscalls that move bytes for a task; the readv family is included so that
    the common libc wrappers are accounted too
 
-   sendfile reports the bytes in *sbytes, not in the return value, so the sbytes
-   pointer of the entry probe is dereferenced on return; the low 4 bytes of the
-   off_t hold the count of any single call below 2 GiB on a little endian
-   machine, whatever the data model of the caller is (the psinfo translator of
-   FreeBSD dtrace has no pr_dmodel member to tell them apart, and arm64 has no
-   32 bit compatibility layer anyway), so a larger single call undercounts. A
-   call that passes no sbytes pointer can not be counted. aio_read and aio_write
-   return 0 when the
-   operation is queued, the bytes arrive in the return value of aio_return, so
-   the direction of an aiocbp is remembered at submission time in an associative
-   array keyed by (pid, aiocbp) - the pid is part of the key because the user
-   virtual address of a control block is not unique across processes - and
-   consumed at aio_return (not an aggregation: an aggregation reads the last
-   committed snapshot and would lag the submission); a result fetched with
-   lio_listio bookkeeping instead of aio_return is not counted, and such a
-   submission leaves its dir[] entry behind (plain associative arrays have no
-   trunc, so the leak can only be bounded by dtrace dynvarsize) */
+   Only the bytes of regular files are counted - the disk io. The descriptor of
+   every call is looked up in the file table of the calling thread and
+   classified through its vnode: in the 15.x kernels the vnode type lives in
+   v_rl.resv1 (older releases keep it in a v_type member), and 1 is VREG.
+   Sockets - the network io - pipes, fifos, ttys and device nodes are not disk
+   io and are left out. sendfile is not counted at all: on FreeBSD it always
+   sends a regular file out of a stream socket, so its bytes are network io.
+
+   The classification happens in the entry probe, because the return probe sees
+   only the return value: the systrace provider sets arg0 and arg1 to it. The
+   result is cached in self->, which is per thread; a signal handler can not run
+   between the two probes of one syscall, so the cached value belongs to the
+   same call. A return that fires before its entry (a syscall in flight when
+   dtrace attaches) finds the initial zero and is not counted.
+
+   The lookup walks curthread->td_proc->p_fd->fd_files->fdt_ofiles[fd].fde_file
+   without the filedesc locks, and the table is copy-on-write through SMR: a
+   descriptor closed, or the table replaced by a concurrent open, yields a
+   stale or NULL entry. All of it is mapped kernel memory, so the worst case is
+   a misclassification of a single transfer while the descriptor tables churn,
+   not a fault. (dtrace has no curproc variable; curthread is the entry point
+   to the kernel structures.)
+
+   aio_read and aio_write return 0 when the operation is queued, the bytes
+   arrive in the return value of aio_return, so the direction of an aiocbp is
+   remembered at submission time in an associative array keyed by (pid, aiocbp)
+   - the pid is part of the key because the user virtual address of a control
+   block is not unique across processes - and consumed at aio_return (not an
+   aggregation: an aggregation reads the last committed snapshot and would lag
+   the submission). The direction comes from two separate clauses, one per
+   syscall: a string comparison inside a clause expression does not compare
+   string contents - probemod == "aio_read" evaluated false for both probes -
+   so it can not pick the direction there. The descriptor of the operation is
+   the first member of the control block, which POSIX fixes, and is read with
+   copyin; a submission whose control block can not be read is not counted, and
+   one that fails never reaches aio_return anyway. Results fetched with lio_listio bookkeeping
+   instead of aio_return are not counted, and such a submission leaves its
+   dir[] entry behind (plain associative arrays have no trunc, so the leak can
+   only be bounded by dtrace dynvarsize) */
 #define DTRACE_SCRIPT \
-	"syscall::read:return /arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
-	"syscall::pread:return /arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
-	"syscall::readv:return /arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
-	"syscall::preadv:return /arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
-	"syscall::write:return /arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
-	"syscall::pwrite:return /arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
-	"syscall::writev:return /arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
-	"syscall::pwritev:return /arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
-	"syscall::sendfile:entry /arg5 != 0/ { self->sb = arg5; }\n" \
-	"syscall::sendfile:return\n" \
+	"syscall::read:entry,syscall::pread:entry,syscall::readv:entry,syscall::preadv:entry,\n" \
+	"syscall::write:entry,syscall::writev:entry,syscall::pwrite:entry,syscall::pwritev:entry\n" \
 	"{\n" \
-	"	this->n = 0;\n" \
-	"	this->n = self->sb == 0 ? 0 : *(int32_t *)copyin(self->sb, 4);\n" \
-	"	self->sb = 0;\n" \
+	"	self->isfile = 0;\n" \
+	"	this->fdp = curthread->td_proc->p_fd;\n" \
+	"	if (this->fdp != 0) {\n" \
+	"		this->fdt = this->fdp->fd_files;\n" \
+	"		if (this->fdt != 0 && arg0 >= 0 && arg0 < this->fdt->fdt_nfiles) {\n" \
+	"			this->fp = this->fdt->fdt_ofiles[arg0].fde_file;\n" \
+	"			if (this->fp != 0 && this->fp->f_vnode != 0)\n" \
+	"				self->isfile = (this->fp->f_vnode->v_rl.resv1 == 1);\n" \
+	"		}\n" \
+	"	}\n" \
 	"}\n" \
-	"syscall::sendfile:return /this->n > 0/ { @w[tid] = sum(this->n); }\n" \
-	"syscall::aio_read:entry { dir[pid,arg0] = 1; }\n" \
-	"syscall::aio_write:entry { dir[pid,arg0] = 2; }\n" \
+	"syscall::read:return /self->isfile && arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
+	"syscall::pread:return /self->isfile && arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
+	"syscall::readv:return /self->isfile && arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
+	"syscall::preadv:return /self->isfile && arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
+	"syscall::write:return /self->isfile && arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
+	"syscall::pwrite:return /self->isfile && arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
+	"syscall::writev:return /self->isfile && arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
+	"syscall::pwritev:return /self->isfile && arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
+	"syscall::aio_read:entry\n" \
+	"{\n" \
+	"	self->isfile = 0;\n" \
+	"	this->cb = copyin(arg0, 4);\n" \
+	"	if (this->cb != 0) {\n" \
+	"		this->fd = *(int *)this->cb;\n" \
+	"		this->fdp = curthread->td_proc->p_fd;\n" \
+	"		if (this->fdp != 0) {\n" \
+	"			this->fdt = this->fdp->fd_files;\n" \
+	"			if (this->fdt != 0 && this->fd >= 0 && this->fd < this->fdt->fdt_nfiles) {\n" \
+	"				this->fp = this->fdt->fdt_ofiles[this->fd].fde_file;\n" \
+	"				if (this->fp != 0 && this->fp->f_vnode != 0)\n" \
+	"					self->isfile = (this->fp->f_vnode->v_rl.resv1 == 1);\n" \
+	"			}\n" \
+	"		}\n" \
+	"	}\n" \
+	"	dir[pid,arg0] = self->isfile == 0 ? 0 : 1;\n" \
+	"}\n" \
+	"syscall::aio_write:entry\n" \
+	"{\n" \
+	"	self->isfile = 0;\n" \
+	"	this->cb = copyin(arg0, 4);\n" \
+	"	if (this->cb != 0) {\n" \
+	"		this->fd = *(int *)this->cb;\n" \
+	"		this->fdp = curthread->td_proc->p_fd;\n" \
+	"		if (this->fdp != 0) {\n" \
+	"			this->fdt = this->fdp->fd_files;\n" \
+	"			if (this->fdt != 0 && this->fd >= 0 && this->fd < this->fdt->fdt_nfiles) {\n" \
+	"				this->fp = this->fdt->fdt_ofiles[this->fd].fde_file;\n" \
+	"				if (this->fp != 0 && this->fp->f_vnode != 0)\n" \
+	"					self->isfile = (this->fp->f_vnode->v_rl.resv1 == 1);\n" \
+	"			}\n" \
+	"		}\n" \
+	"	}\n" \
+	"	dir[pid,arg0] = self->isfile == 0 ? 0 : 2;\n" \
+	"}\n" \
 	"syscall::aio_return:entry { self->cb = arg0; }\n" \
 	"syscall::aio_return:return\n" \
 	"{\n" \

@@ -617,28 +617,29 @@ counters of
 are not maintained for regular files, and
 .BR rctl (8)
 keeps decaying rates rather than cumulative bytes. The counters are the bytes
-moved by the read and write family of system calls, the bytes that
-.BR sendfile (2)
-reports through its
-.I sbytes
-result, and the bytes that the asynchronous read and write pair report through
+moved by the read and write family of system calls, and the bytes that the
+asynchronous read and write pair report through
 .BR aio_return (2),
-which is what the VFS
-READ and VFS WRITE columns of the Linux build show. There is no block layer
-counter to pair them with, so the DISK READ and DISK WRITE columns report the
-same numbers, one second behind at worst.
+when the descriptor of the call refers to a regular file; that is the disk io
+of the task. The io of sockets - the network io - pipes, fifos, ttys and
+device nodes is not counted.
 .BR sendfile (2)
-calls that pass no
-.I sbytes
-pointer can not be counted, and asynchronous results fetched through
+is not counted either: on FreeBSD it always sends a regular file out of a
+stream socket, so its bytes are network io. The numbers are what the VFS READ
+and VFS WRITE columns of the Linux build show, restricted to regular files.
+There is no block layer counter to pair them with, so the DISK READ and DISK
+WRITE columns report the same numbers, one second behind at worst.
+Asynchronous results fetched through
 .BR lio_listio (2)
 bookkeeping instead of
 .BR aio_return (2)
-are not counted either.
+are not counted.
 .PP
 Root is required, and
 .BR dtrace (1)
-must be available.
+must be available. The dtrace kernel modules are loaded automatically when
+they are not loaded yet, which needs root as well; they do not survive a
+reboot.
 The SWAPIN and IO columns are not shown, as FreeBSD has no delay accounting.
 The PRIO column is derived from the scheduling class and the nice value,
 because there is no

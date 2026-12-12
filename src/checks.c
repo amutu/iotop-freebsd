@@ -80,6 +80,8 @@ inline int system_checks(void) {
 
 #else /* __FreeBSD__ */
 
+#include <stdlib.h>
+
 inline int system_checks(void) {
 	if (geteuid()!=0) {
 		printf(
@@ -96,11 +98,20 @@ inline int system_checks(void) {
 		return 1;
 	}
 	if (access("/dev/dtrace/dtrace",R_OK)) {
-		printf(
-			"Could not run iotop: /dev/dtrace/dtrace is not readable, dtrace can not be used.\n"
-			"The dtrace kernel modules are probably not loaded (they do not survive a reboot);\n"
-			"load them with: kldload dtraceall\n");
-		return 1;
+		// the device node is created by the dtrace module itself when it loads,
+		// so loading the modules is all that is needed; dtraceall pulls in dtrace
+		// and its dependencies. kldload needs root, which is required here
+		// anyway. The modules do not survive a reboot, so this runs on the first
+		// use after every boot.
+		(void)system("/sbin/kldload dtraceall >/dev/null 2>&1");
+		if (access("/dev/dtrace/dtrace",R_OK)) {
+			printf(
+				"Could not run iotop: /dev/dtrace/dtrace is not readable and the dtrace\n"
+				"kernel modules could not be loaded automatically. Load them with:\n"
+				"\tkldload dtraceall\n"
+				"or check that the kernel supports dtrace.\n");
+			return 1;
+		}
 	}
 	return 0;
 }
