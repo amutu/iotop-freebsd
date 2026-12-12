@@ -63,8 +63,11 @@ You should have received a copy of the GNU General Public License along with thi
    only the return value: the systrace provider sets arg0 and arg1 to it. The
    result is cached in self->, which is per thread; a signal handler can not run
    between the two probes of one syscall, so the cached value belongs to the
-   same call. A return that fires before its entry (a syscall in flight when
-   dtrace attaches) finds the initial zero and is not counted.
+   same call. Every return that saw the flag clears it, counted or not, so the
+   flag never survives into the next call; the aio entries classify into a
+   this-> local of their own, because they have no return probe that could
+   clear the flag. A return that fires before its entry (a syscall in flight
+   when dtrace attaches) finds the initial zero and is not counted.
 
    The lookup walks curthread->td_proc->p_fd->fd_files->fdt_ofiles[fd].fde_file
    without the filedesc locks, and the table is copy-on-write through SMR: a
@@ -80,16 +83,22 @@ You should have received a copy of the GNU General Public License along with thi
    - the pid is part of the key because the user virtual address of a control
    block is not unique across processes - and consumed at aio_return (not an
    aggregation: an aggregation reads the last committed snapshot and would lag
-   the submission). The direction comes from two separate clauses, one per
-   syscall: a string comparison inside a clause expression does not compare
-   string contents - probemod == "aio_read" evaluated false for both probes -
-   so it can not pick the direction there. The descriptor of the operation is
-   the first member of the control block, which POSIX fixes, and is read with
-   copyin; a submission whose control block can not be read is not counted, and
-   one that fails never reaches aio_return anyway. Results fetched with lio_listio bookkeeping
-   instead of aio_return are not counted, and such a submission leaves its
-   dir[] entry behind (plain associative arrays have no trunc, so the leak can
-   only be bounded by dtrace dynvarsize) */
+   the submission). Every submission stores an entry - 1 or 2 for a regular
+   file, 0 for anything else - and the consuming clause stores 0 back, because
+   storing 0 is what frees a plain associative array entry in dtrace. The
+   unconditional store also clears an entry a control block carries over from
+   an earlier submission whose result was fetched with lio_listio bookkeeping
+   instead of aio_return, so a reused block can not inherit the direction of
+   that submission. A result fetched that way, or an abandoned block, is not
+   counted and its entry is never freed: that is the only leak of the array,
+   bounded by the dynvarsize of the dynamic variable space (1 MB by default).
+   The direction comes from two separate clauses, one per syscall: a string
+   comparison inside a clause expression does not compare string contents -
+   probemod == "aio_read" evaluated false for both probes - so it can not pick
+   the direction there. The descriptor of the operation is the first member of
+   the control block, which POSIX fixes, and is read with copyin; a submission
+   whose control block can not be read is not counted, and one that fails never
+   reaches aio_return anyway. */
 #define DTRACE_SCRIPT \
 	"syscall::read:entry,syscall::pread:entry,syscall::readv:entry,syscall::preadv:entry,\n" \
 	"syscall::write:entry,syscall::writev:entry,syscall::pwrite:entry,syscall::pwritev:entry\n" \
@@ -105,17 +114,17 @@ You should have received a copy of the GNU General Public License along with thi
 	"		}\n" \
 	"	}\n" \
 	"}\n" \
-	"syscall::read:return /self->isfile && arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
-	"syscall::pread:return /self->isfile && arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
-	"syscall::readv:return /self->isfile && arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
-	"syscall::preadv:return /self->isfile && arg1 > 0/ { @r[tid] = sum(arg1); }\n" \
-	"syscall::write:return /self->isfile && arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
-	"syscall::pwrite:return /self->isfile && arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
-	"syscall::writev:return /self->isfile && arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
-	"syscall::pwritev:return /self->isfile && arg1 > 0/ { @w[tid] = sum(arg1); }\n" \
+	"syscall::read:return /self->isfile/ { if (arg1 > 0) @r[tid] = sum(arg1); self->isfile = 0; }\n" \
+	"syscall::pread:return /self->isfile/ { if (arg1 > 0) @r[tid] = sum(arg1); self->isfile = 0; }\n" \
+	"syscall::readv:return /self->isfile/ { if (arg1 > 0) @r[tid] = sum(arg1); self->isfile = 0; }\n" \
+	"syscall::preadv:return /self->isfile/ { if (arg1 > 0) @r[tid] = sum(arg1); self->isfile = 0; }\n" \
+	"syscall::write:return /self->isfile/ { if (arg1 > 0) @w[tid] = sum(arg1); self->isfile = 0; }\n" \
+	"syscall::pwrite:return /self->isfile/ { if (arg1 > 0) @w[tid] = sum(arg1); self->isfile = 0; }\n" \
+	"syscall::writev:return /self->isfile/ { if (arg1 > 0) @w[tid] = sum(arg1); self->isfile = 0; }\n" \
+	"syscall::pwritev:return /self->isfile/ { if (arg1 > 0) @w[tid] = sum(arg1); self->isfile = 0; }\n" \
 	"syscall::aio_read:entry\n" \
 	"{\n" \
-	"	self->isfile = 0;\n" \
+	"	this->isfile = 0;\n" \
 	"	this->cb = copyin(arg0, 4);\n" \
 	"	if (this->cb != 0) {\n" \
 	"		this->fd = *(int *)this->cb;\n" \
@@ -125,15 +134,15 @@ You should have received a copy of the GNU General Public License along with thi
 	"			if (this->fdt != 0 && this->fd >= 0 && this->fd < this->fdt->fdt_nfiles) {\n" \
 	"				this->fp = this->fdt->fdt_ofiles[this->fd].fde_file;\n" \
 	"				if (this->fp != 0 && this->fp->f_vnode != 0)\n" \
-	"					self->isfile = (this->fp->f_vnode->v_rl.resv1 == 1);\n" \
+	"					this->isfile = (this->fp->f_vnode->v_rl.resv1 == 1);\n" \
 	"			}\n" \
 	"		}\n" \
 	"	}\n" \
-	"	dir[pid,arg0] = self->isfile == 0 ? 0 : 1;\n" \
+	"	dir[pid,arg0] = this->isfile ? 1 : 0;\n" \
 	"}\n" \
 	"syscall::aio_write:entry\n" \
 	"{\n" \
-	"	self->isfile = 0;\n" \
+	"	this->isfile = 0;\n" \
 	"	this->cb = copyin(arg0, 4);\n" \
 	"	if (this->cb != 0) {\n" \
 	"		this->fd = *(int *)this->cb;\n" \
@@ -143,11 +152,11 @@ You should have received a copy of the GNU General Public License along with thi
 	"			if (this->fdt != 0 && this->fd >= 0 && this->fd < this->fdt->fdt_nfiles) {\n" \
 	"				this->fp = this->fdt->fdt_ofiles[this->fd].fde_file;\n" \
 	"				if (this->fp != 0 && this->fp->f_vnode != 0)\n" \
-	"					self->isfile = (this->fp->f_vnode->v_rl.resv1 == 1);\n" \
+	"					this->isfile = (this->fp->f_vnode->v_rl.resv1 == 1);\n" \
 	"			}\n" \
 	"		}\n" \
 	"	}\n" \
-	"	dir[pid,arg0] = self->isfile == 0 ? 0 : 2;\n" \
+	"	dir[pid,arg0] = this->isfile ? 2 : 0;\n" \
 	"}\n" \
 	"syscall::aio_return:entry { self->cb = arg0; }\n" \
 	"syscall::aio_return:return\n" \
